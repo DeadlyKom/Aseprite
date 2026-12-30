@@ -1,6 +1,6 @@
 -- Hex Repeat. Штатные инструменты редактируют исходный слой.
 -- Шесть копий хранятся в отдельном заблокированном служебном слое.
-local Hex = { version="1.9" }
+local Hex = { version="1.10" }
 
 local function alive(sprite)
   if not sprite then return false end
@@ -1095,6 +1095,115 @@ local function run(action, clearError)
   return true
 end
 
+-- Считаем размер потока столбца с командами пропуска, вывода и конца.
+local function fogColumnSize(column)
+  local size,i=1,1
+  while i<=42 do
+    -- Пропуск нулей перед серией нужен только при наличии следующих данных.
+    local first=i
+    while i<=42 and column:byte(i)==0 do i=i+1 end
+    if i>42 then break end
+    if i>first then size=size+1 end
+    -- Включаем команду вывода и все ненулевые байты серии.
+    first=i
+    while i<=42 and column:byte(i)~=0 do i=i+1 end
+    size=size+1+i-first
+  end
+  return size
+end
+
+-- Оцениваем общую страницу по текущим пикселям слоя без записи файлов.
+local function fogInfo(sprite,layer,source)
+  assert(app.sprite==sprite and app.layer==layer,"Вернись на исходный слой FOG.")
+  assert(sprite.width>=624 and #sprite.frames>=8,"Для расчёта нужны 13 ячеек и 8 кадров.")
+  -- Расширяем контур шести сторон на все тринадцать ячеек первой строки.
+  local rows={}
+  for y,row in ipairs(source.rows) do
+    local line={}
+    for side=0,12 do
+      for x=row[1],47-row[1] do line[#line+1]=side*48+x end
+    end
+    rows[y]=line
+  end
+  local area={bounds=Rectangle(0,source.bounds.y,624,42),rows=rows}
+  local zero=string.rep("\0",42)
+  local seen,unique,repeatCount,empty,size={},0,0,0,0
+  -- Пустой столбец обозначается нулевым смещением без потока данных.
+  local function account(column)
+    if column==zero then empty=empty+1;return end
+    if seen[column] then repeatCount=repeatCount+1;return end
+    seen[column]=true
+    unique=unique+1
+    size=size+fogColumnSize(column)
+  end
+  -- Собираем столбцы снизу вверх, учитывая смещения изображений в кадрах.
+  local idle,used={},{}
+  for x=1,6 do used[x]={} end
+  for frame=1,8 do
+    local image=Hex.capture(sprite,layer,frame,area)
+    idle[frame]={}
+    for x=1,6 do
+      local sides={}
+      idle[frame][x]=sides
+      for side=1,13 do
+        local bytes={}
+        local left=(side-1)*48+(x-1)*8
+        for y=41,0,-1 do
+          local byte=0
+          for dx=0,7 do
+            -- Учитываем непрозрачные пиксели так же, как в окне FOG.
+            local opaque=app.pixelColor.rgbaA(image:getPixel(left+dx,y))>0
+            byte=byte*2+(opaque and 1 or 0)
+          end
+          bytes[#bytes+1]=byte
+        end
+        local column=string.char(table.unpack(bytes))
+        if side<=6 then
+          sides[side]=column
+          if column~=zero then used[x][side]=true end
+        else
+          account(column)
+        end
+      end
+    end
+  end
+  -- Для каждого столбца оставляем только стороны, влияющие хотя бы на одну фазу.
+  local idleTable,reconTable=0,7*8*6*2
+  for x=1,6 do
+    for frame=1,8 do
+      local variants={zero}
+      for side=1,6 do
+        if used[x][side] then
+          local part=idle[frame][x][side]
+          -- Добавляем комбинации с очередной стороной через побитовое ИЛИ.
+          for i=1,#variants do
+            local bytes={}
+            for y=1,42 do bytes[y]=variants[i]:byte(y) | part:byte(y) end
+            variants[#variants+1]=string.char(table.unpack(bytes))
+          end
+        end
+      end
+      idleTable=idleTable+2*#variants
+      for _,column in ipairs(variants) do account(column) end
+    end
+  end
+  -- Сравниваем размер графики и двухбайтовых смещений с размером страницы.
+  local total=size+idleTable+reconTable
+  local count=unique+repeatCount+empty
+  return {
+    ("Холст %d×%d, ячейка 48×%d, гекс 48×42"):format(sprite.width,sprite.height,source.bounds.y+42),
+    "Слой: "..layer.name.." · первые 8 кадров",
+    "Idle: 6 сторон, 64 комбинации · Рассеивание: 7",
+    ("Уникальных столбцов: %d · Повторов: %d"):format(unique,repeatCount),
+    ("Пустых ссылок: %d · Всего ссылок: %d"):format(empty,count),
+    ("Таблица Idle: %d Б · Рассеивание: %d Б"):format(idleTable,reconTable),
+    ("Графика: %d Б · Экономия потоков: %.1f%%"):format(size,100*(1-size/(count*42))),
+    ("Итого без выравнивания: %d / 16384 Б"):format(total),
+    total<=16384 and ("Свободно: %d Б"):format(16384-total) or ("Превышение: %d Б"):format(total-16384)
+  }
+end
+
+
 -- Просмотр шести направлений из первой строки Grid-01 и Grid-04.
 -- Карта и результат объединения живут только в окне просмотра.
 local function openFog()
@@ -1229,6 +1338,11 @@ local function openFog()
   dlg:newrow()
   dlg:check{id="fogPlay",text="Анимация",selected=false}
   dlg:check{id="fogShift",text="Сдвиг 04",selected=false}
+  dlg:button{text="Информация",onclick=function()
+    -- Пересчитываем объём по запросу, включая несохранённые правки.
+    local ok,report=pcall(fogInfo,sprite,layer,source)
+    app.alert{title="FOG · Расчёт размера",text=ok and report or tostring(report)}
+  end}
   dlg:newrow()
   dlg:label{text="ЛКМ по гексу — открыть или закрыть"}
   clock=Timer{interval=0.15,ontick=function() refreshFog(true) end}
