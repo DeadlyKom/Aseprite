@@ -1,6 +1,6 @@
 -- Hex Repeat. Штатные инструменты редактируют исходный слой.
 -- Шесть копий хранятся в отдельном заблокированном служебном слое.
-local Hex = { version="1.13" }
+local Hex = { version="1.16" }
 
 local function alive(sprite)
   if not sprite then return false end
@@ -1310,6 +1310,41 @@ local function openFog()
     end
   end
   local dlg,clock,preview
+  local grid,gridOpacity,gridSolid
+  -- Строим прозрачный контур только для окна FOG, без слоёв в документе.
+  local function fogGrid()
+    local settings=dialog.data
+    local opacity,solid=settings.gridOpacity,settings.gridSolid
+    -- Повторно используем сетку, пока настройки основной панели не изменились.
+    if grid and gridOpacity==opacity and gridSolid==solid then return grid end
+    local overlay=Image(240,170,ColorMode.RGB)
+    overlay:clear(0)
+    local alpha=math.floor(255*opacity/100+0.5)
+    local dark=app.pixelColor.rgba(0,0,0,alpha)
+    local light=app.pixelColor.rgba(255,255,255,alpha)
+    -- Находим край по четырём соседям, как в сетке основного просмотра.
+    for y=0,41 do
+      local margin=rows[y+1][1]
+      local above=rows[y] and rows[y][1] or 48
+      local below=rows[y+2] and rows[y+2][1] or 48
+      local edge=math.max(margin+1,above,below)
+      for x=margin,47-margin do
+        if x<edge or x>=48-edge then
+          for _,cell in ipairs(cells) do
+            local px,py=cell.x+x,cell.y+y
+            overlay:drawPixel(px,py,(not solid and (px+py)%2==0) and light or dark)
+          end
+        end
+      end
+    end
+    grid,gridOpacity,gridSolid=overlay,opacity,solid
+    return grid
+  end
+  local shifts={"Без сдвига","Алгоритм 04","Случайный старт"}
+  -- Запоминаем фазу каждой ячейки, включая пока закрытые гексы.
+  local function shuffleIdle()
+    for _,cell in ipairs(cells) do cell.startPhase=math.random(0,7) end
+  end
   -- Окно FOG ведёт собственный отсчёт кадров независимо от холста.
   local tick=0
   local land=app.pixelColor.rgba(0,192,0,255)
@@ -1321,6 +1356,7 @@ local function openFog()
     -- Отдельная карта движения сохраняет ручную раскладку Idle.
     local visible,reveal={},{}
     local idleTick=mode==1 and tick or step%8
+    local shift=dlg.data.fogIdle
     for _,cell in ipairs(cells) do
       visible[cell]=cell.visible
       if mode~=1 then
@@ -1362,8 +1398,11 @@ local function openFog()
           local other=lookup[key(cell.q+d[1],cell.r+d[2])]
           if not other or not visible[other] then sides[#sides+1]=(index-1)*48 end
         end
-        -- Без сдвига все гексы показывают выбранную фазу.
-        local phase=(idleTick+(dlg.data.fogShift and (cell.q+3*cell.r) or 0))%8+1
+        -- Смещаем только Idle, сохраняя общий кадр рассеивания.
+        local offset=0
+        if shift==shifts[2] then offset=cell.q+3*cell.r
+        elseif shift==shifts[3] then offset=cell.startPhase end
+        local phase=(idleTick+offset)%8+1
         if not images[phase] then images[phase]=Hex.capture(sprite,layer,phase,source) end
         local image=images[phase]
         -- Сдвиг Idle не меняет выбранную фазу раскрытия.
@@ -1466,7 +1505,11 @@ local function openFog()
       local gc=ev.context
       gc.color=Color{r=0,g=0,b=0}
       gc:fillRect(Rectangle(0,0,240,170))
-      if preview then gc:drawImage(preview,0,0) end
+      if preview then
+        gc:drawImage(preview,0,0)
+        -- Накладываем сетку после тумана, чтобы видеть стыки на закрытых гексах.
+        if dlg.data.fogGrid then gc:drawImage(fogGrid(),0,0) end
+      end
       gc.color=Color{r=95,g=108,b=125}
       if not preview then gc:fillText("Выбери исходный слой FOG",8,78);return end
       if mode~=1 then return end
@@ -1509,8 +1552,49 @@ local function openFog()
     dlg:slider{id="fogCenter",label="Кадр",min=1,max=16,value=1,visible=false,onchange=selectFogFrame}
   end
   dlg:newrow()
+  -- Выбираем закон чередования фаз для всех режимов просмотра.
+  local shufflePressed=false
+  dlg:combobox{id="fogIdle",label="Idle",options=shifts,option=shifts[1],onchange=function()
+    local random=dlg.data.fogIdle==shifts[3]
+    if random and not cells[1].startPhase then shuffleIdle() end
+    -- Разрешаем обновление фаз только при случайном старте.
+    shufflePressed=false
+    dlg:modify{id="fogShuffle",enabled=random}
+    refreshFog(false)
+  end}
+  -- Штатная стрелка обновления из текущей темы справа от списка Idle.
+  dlg:samerow()
+  dlg:canvas{id="fogShuffle",width=22,height=20,hexpand=false,vexpand=false,enabled=false,
+    onpaint=function(ev)
+      local gc=ev.context
+      local active=dlg.data.fogIdle==shifts[3]
+      local pressed=active and shufflePressed
+      gc:drawThemeRect(pressed and "button_selected" or "button_normal",0,0,gc.width,gc.height)
+      -- Центрируем значок 10×10 с учётом нижней кромки кнопки.
+      local x,y=math.floor((gc.width-10)/2),math.floor((gc.height-10)/2)-1
+      local opacity=gc.opacity
+      if not active then gc.opacity=85 end
+      gc:drawThemeImage(pressed and "arrow_circle_cw_selected" or "arrow_circle_cw",x,pressed and y+1 or y)
+      gc.opacity=opacity
+    end,
+    onmousedown=function(ev)
+      if ev.button~=MouseButton.LEFT or dlg.data.fogIdle~=shifts[3] then return end
+      shufflePressed=true
+      dlg:repaint()
+    end,
+    onmouseup=function(ev)
+      if not shufflePressed or ev.button~=MouseButton.LEFT then return end
+      shufflePressed=false
+      dlg:repaint()
+      -- Отменяем нажатие при отпускании мыши за пределами кнопки.
+      if ev.x<0 or ev.x>=22 or ev.y<0 or ev.y>=20 or dlg.data.fogIdle~=shifts[3] then return end
+      -- Перераспределяем фазы без сброса таймера, ползунка и открытых гексов.
+      shuffleIdle()
+      refreshFog(false)
+    end}
+  dlg:newrow()
   dlg:check{id="fogPlay",text="Анимация",selected=false}
-  dlg:check{id="fogShift",text="Сдвиг 04",selected=false}
+  dlg:check{id="fogGrid",text="Сетка",selected=false,onclick=function() dlg:repaint() end}
   dlg:button{text="Информация",onclick=function()
     -- Пересчитываем объём по запросу, включая несохранённые правки.
     local ok,report=pcall(fogInfo,sprite,layer,source)
