@@ -1,6 +1,6 @@
 -- Hex Repeat. Штатные инструменты редактируют исходный слой.
 -- Шесть копий хранятся в отдельном заблокированном служебном слое.
-local Hex = { version="1.5" }
+local Hex = { version="1.9" }
 
 local function alive(sprite)
   if not sprite then return false end
@@ -1062,7 +1062,7 @@ end
 if not app.isUIAvailable then return Hex end
 
 local controller = Hex.controller()
-local dialog, timer
+local dialog, timer, fogDialog
 local closing, busy = false, false
 local requested, restoreRequested, refreshRequested = nil, false, false
 local displayedMode, modeNeedsSync = false, false
@@ -1076,6 +1076,7 @@ local errorCopyX = 218
 local ticks = 0
 
 local function cleanup()
+  if fogDialog then fogDialog:close() end
   if closing then return end
   closing = true
   if timer then timer:stop() end
@@ -1093,6 +1094,150 @@ local function run(action, clearError)
   if clearError~=false then errorText = nil end
   return true
 end
+
+-- Просмотр шести направлений из первой строки Grid-01 и Grid-04.
+-- Карта и результат объединения живут только в окне просмотра.
+local function openFog()
+  if fogDialog then fogDialog:close();return end
+  local sprite,layer=app.sprite,app.layer
+  assert(sprite and layer and layer.isImage,"Выбери слой с шестью гексами Idle.")
+  -- Проверяем размер первой строки из шести ячеек Idle и наличие восьми фаз.
+  assert(sprite.width>=288 and (sprite.height==48 or sprite.height>=64) and #sprite.frames>=8,
+    "Нужны шесть ячеек 48×48 или 48×64 в первом ряду и минимум восемь кадров.")
+  assert(sprite.colorMode==ColorMode.RGB or sprite.colorMode==ColorMode.INDEXED,
+    "Для FOG нужен лист RGB или Indexed.")
+  local directions={{1,0},{0,1},{-1,1},{-1,0},{0,-1},{1,-1}}
+  -- Отступы контура взяты из нижних 42 строк разметки гекса.
+  local inset={22,20,18,15,13,11,9,6,4,2}
+  local rows,cells,lookup={},{},{}
+  local function key(q,r) return q..","..r end
+  -- Готовим точные координаты всех шести масок для чтения исходного слоя.
+  for y=0,41 do
+    local margin=inset[y+1] or inset[43-y] or 0
+    local row={}
+    for side=0,5 do
+      for x=margin,47-margin do row[#row+1]=side*48+x end
+    end
+    rows[y+1]=row
+  end
+  -- Отсчитываем 42 строки гекса от нижнего края первой ячейки.
+  local cellHeight=sprite.height==48 and 48 or 64
+  local source={bounds=Rectangle(0,cellHeight-42,288,42),rows=rows}
+  -- Открываем центр и первое кольцо, второе кольцо оставляем закрытым.
+  for r=-2,2 do
+    for q=-2,2 do
+      local radius=math.max(math.abs(q),math.abs(r),math.abs(q+r))
+      if radius<=2 then
+        local cell={x=96+48*q+24*r,y=64+32*r,q=q,r=r,visible=radius<2}
+        cells[#cells+1]=cell
+        lookup[key(q,r)]=cell
+      end
+    end
+  end
+  local dlg,clock,preview
+  -- Окно FOG ведёт собственный отсчёт кадров независимо от холста.
+  local tick=0
+  local land=app.pixelColor.rgba(0,192,0,255)
+  local dark=app.pixelColor.rgba(0,0,0,255)
+  local function redraw()
+    local images,blocked={},{}
+    local output=Image(240,170,ColorMode.RGB)
+    output:clear(dark)
+    -- Для каждой клетки находим закрытые стороны в порядке E, SE, SW, W, NW, NE.
+    for _,cell in ipairs(cells) do
+      if cell.visible then
+        local sides={}
+        for index,d in ipairs(directions) do
+          local other=lookup[key(cell.q+d[1],cell.r+d[2])]
+          if not other or not other.visible then sides[#sides+1]=(index-1)*48 end
+        end
+        -- Без сдвига все гексы показывают выбранную фазу.
+        local phase=(tick+(dlg.data.fogShift and (cell.q+3*cell.r) or 0))%8+1
+        if not images[phase] then images[phase]=Hex.capture(sprite,layer,phase,source) end
+        local image=images[phase]
+        -- В общей части двух гексов чёрный пиксель любой маски имеет приоритет.
+        for y=0,41 do
+          local margin=inset[y+1] or inset[43-y] or 0
+          for x=margin,47-margin do
+            local covered=false
+            for _,offset in ipairs(sides) do
+              if app.pixelColor.rgbaA(image:getPixel(offset+x,y))>0 then covered=true;break end
+            end
+            local px,py=cell.x+x,cell.y+y
+            local index=py*240+px
+            if covered then blocked[index]=true end
+            output:drawPixel(px,py,blocked[index] and dark or land)
+          end
+        end
+      end
+    end
+    preview=output
+    dlg:repaint()
+  end
+  local syncingFrame=false
+  local function refreshFog(advance)
+    if app.sprite~=sprite or app.layer~=layer then
+      if preview then preview=nil;dlg:repaint() end
+      return
+    end
+    if advance and dlg.data.fogPlay then tick=(tick+1)%8 end
+    if not run(redraw,false) then dlg:close();return end
+    -- Обновляем ползунок при воспроизведении без повторного вызова перемотки.
+    if dlg.data.fogFrame~=tick+1 then
+      syncingFrame=true
+      dlg:modify{id="fogFrame",value=tick+1}
+      syncingFrame=false
+    end
+  end
+  local function selectFogFrame()
+    if syncingFrame or app.sprite~=sprite or app.layer~=layer then return end
+    -- Останавливаем просмотр на выбранной фазе тумана.
+    tick=dlg.data.fogFrame-1
+    if dlg.data.fogPlay then dlg:modify{id="fogPlay",selected=false} end
+    refreshFog(false)
+  end
+  dlg=Dialog{title="FOG · Idle",onclose=function()
+    if clock then clock:stop() end
+    fogDialog=nil
+  end}
+  dlg:canvas{width=240,height=170,hexpand=false,vexpand=false,
+    onpaint=function(ev)
+      local gc=ev.context
+      gc.color=Color{r=0,g=0,b=0}
+      gc:fillRect(Rectangle(0,0,240,170))
+      if preview then gc:drawImage(preview,0,0) end
+      gc.color=Color{r=95,g=108,b=125}
+      if not preview then gc:fillText("Выбери исходный слой Idle",8,78);return end
+      for _,cell in ipairs(cells) do
+        if not cell.visible then gc:fillRect(Rectangle(cell.x+23,cell.y+20,2,2)) end
+      end
+    end,
+    onmouseup=function(ev)
+      if ev.button~=MouseButton.LEFT or not preview then return end
+      for _,cell in ipairs(cells) do
+        local x,y=ev.x-cell.x,ev.y-cell.y
+        local margin=inset[y+1] or inset[43-y] or 0
+        if y>=0 and y<42 and x>=margin and x<48-margin then
+          cell.visible=not cell.visible
+          refreshFog(false)
+          return
+        end
+      end
+    end}
+  dlg:newrow()
+  dlg:slider{id="fogFrame",label="Кадр",min=1,max=8,value=tick+1,onchange=selectFogFrame}
+  dlg:newrow()
+  dlg:check{id="fogPlay",text="Анимация",selected=false}
+  dlg:check{id="fogShift",text="Сдвиг 04",selected=false}
+  dlg:newrow()
+  dlg:label{text="ЛКМ по гексу — открыть или закрыть"}
+  clock=Timer{interval=0.15,ontick=function() refreshFog(true) end}
+  fogDialog=dlg
+  dlg:show{wait=false}
+  clock:start()
+  refreshFog(false)
+end
+
 
 -- Текст рисуется в фиксированной области и не меняет ширину панели.
 local function paintStatus(ev)
@@ -1255,6 +1400,7 @@ dialog:canvas{ id="error", width=240, height=90, vexpand=false,
 dialog:newrow()
 dialog:button{ text="Вернуть маску", onclick=function() restoreRequested=true end }
 dialog:button{ text="Обновить", onclick=function() refreshRequested=true end }
+dialog:button{ text="FOG", onclick=function() run(openFog) end }
 dialog:newrow()
 dialog:button{ text="Закрыть", label="Версия "..Hex.version, onclick=function() dialog:close() end }
 
