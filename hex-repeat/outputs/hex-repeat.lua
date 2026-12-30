@@ -1,6 +1,6 @@
 -- Hex Repeat. Штатные инструменты редактируют исходный слой.
 -- Шесть копий хранятся в отдельном заблокированном служебном слое.
-local Hex = { version="1.10" }
+local Hex = { version="1.13" }
 
 local function alive(sprite)
   if not sprite then return false end
@@ -1190,21 +1190,74 @@ local function fogInfo(sprite,layer,source)
   -- Сравниваем размер графики и двухбайтовых смещений с размером страницы.
   local total=size+idleTable+reconTable
   local count=unique+repeatCount+empty
+  -- Проверяем число двухбайтовых ссылок и размещение в одной странице.
+  local valid=count*2==idleTable+reconTable and total<=16384
+  local name=app.fs.fileName(sprite.filename)
+  local function bytes(n) return ("%d B"):format(n) end
   return {
-    ("Холст %d×%d, ячейка 48×%d, гекс 48×42"):format(sprite.width,sprite.height,source.bounds.y+42),
-    "Слой: "..layer.name.." · первые 8 кадров",
-    "Idle: 6 сторон, 64 комбинации · Рассеивание: 7",
-    ("Уникальных столбцов: %d · Повторов: %d"):format(unique,repeatCount),
-    ("Пустых ссылок: %d · Всего ссылок: %d"):format(empty,count),
-    ("Таблица Idle: %d Б · Рассеивание: %d Б"):format(idleTable,reconTable),
-    ("Графика: %d Б · Экономия потоков: %.1f%%"):format(size,100*(1-size/(count*42))),
-    ("Итого без выравнивания: %d / 16384 Б"):format(total),
-    total<=16384 and ("Свободно: %d Б"):format(16384-total) or ("Превышение: %d Б"):format(total-16384)
+    {name~="" and name or "Untitled"},false,
+    {"Canvas",("%d x %d"):format(sprite.width,sprite.height)},
+    {"Cell","48 x "..(source.bounds.y+42)},
+    {"Hex","48 x 42"},{"Frames","8"},{"Idle","6"},{"Recon","7"},false,
+    {"Idle combinations","64"},{"Unique columns",tostring(unique)},
+    {"Duplicate columns",tostring(repeatCount)},{"Empty columns",tostring(empty)},
+    {"Compression",("%.1f %%"):format(100*(1-size/(count*42)))},false,
+    {"Idle table",bytes(idleTable)},{"Recon table",bytes(reconTable)},
+    {"Graphics",bytes(size)},false,
+    {"Total",bytes(total)},{"Available",bytes(16384)},
+    {total<=16384 and "Free" or "Overflow",bytes(math.abs(16384-total)),total<=16384},
+    false,{"Verification (size)",valid and "OK" or "ERROR",valid}
   }
 end
 
+-- Выводим расчёт в двух колонках с общей правой границей значений.
+local function showFogInfo(report)
+  local info=Dialog{title="FOG · Информация"}
+  local height=12
+  for _,row in ipairs(report) do height=height+(row and 17 or 10) end
+  info:canvas{width=288,height=height,hexpand=false,vexpand=false,
+    onpaint=function(ev)
+      local gc=ev.context
+      local right,y=gc.width-10,6
+      gc.color=Color{r=35,g=35,b=35}
+      gc:fillRect(Rectangle(0,0,gc.width,gc.height))
+      for index,row in ipairs(report) do
+        if row then
+          -- Оставляем место для значения и сокращаем длинное имя файла.
+          local value=row[2] or ""
+          local x=right-gc:measureText(value).width
+          local label=row[1]
+          if index==1 and gc:measureText(label).width>right-10 then
+            local chars={}
+            for _,code in utf8.codes(label) do
+              local char=utf8.char(code)
+              if gc:measureText(table.concat(chars)..char.."...").width>right-10 then break end
+              chars[#chars+1]=char
+            end
+            label=table.concat(chars).."..."
+          end
+          gc.color=index==1 and Color{r=255,g=219,b=122} or Color{r=212,g=216,b=221}
+          gc:fillText(label,10,y)
+          -- Выделяем остаток и результат проверки размера страницы.
+          if row[3]~=nil then
+            gc.color=row[3] and Color{r=126,g=222,b=143} or Color{r=255,g=121,b=108}
+          end
+          if row[2] then gc:fillText(value,x,y) end
+          y=y+17
+        else
+          gc.color=Color{r=86,g=91,b=99}
+          gc:fillRect(Rectangle(10,y+4,right-10,1))
+          y=y+10
+        end
+      end
+    end}
+  info:newrow()
+  info:button{text="OK",focus=true,onclick=function() info:close() end}
+  info:show{wait=true}
+end
 
--- Просмотр шести направлений из первой строки Grid-01 и Grid-04.
+
+-- Просмотр Idle, раскрытия центра и движения по шести направлениям.
 -- Карта и результат объединения живут только в окне просмотра.
 local function openFog()
   if fogDialog then fogDialog:close();return end
@@ -1232,6 +1285,19 @@ local function openFog()
   -- Отсчитываем 42 строки гекса от нижнего края первой ячейки.
   local cellHeight=sprite.height==48 and 48 or 64
   local source={bounds=Rectangle(0,cellHeight-42,288,42),rows=rows}
+  -- На полном листе после Idle расположены центр и шесть направлений движения.
+  local modes={"Idle"}
+  local mode,step=1,0
+  local revealRows={}
+  if sprite.width>=624 then
+    modes={"Idle","Из центра","Вправо","Вниз вправо","Вниз влево","Влево","Вверх влево","Вверх вправо"}
+    -- Читаем только один контур для каждой маски рассеивания.
+    for y,row in ipairs(rows) do
+      local line={}
+      for x=row[1],47-row[1] do line[#line+1]=x end
+      revealRows[y]=line
+    end
+  end
   -- Открываем центр и первое кольцо, второе кольцо оставляем закрытым.
   for r=-2,2 do
     for q=-2,2 do
@@ -1252,23 +1318,65 @@ local function openFog()
     local images,blocked={},{}
     local output=Image(240,170,ColorMode.RGB)
     output:clear(dark)
+    -- Отдельная карта движения сохраняет ручную раскладку Idle.
+    local visible,reveal={},{}
+    local idleTick=mode==1 and tick or step%8
+    for _,cell in ipairs(cells) do
+      visible[cell]=cell.visible
+      if mode~=1 then
+        -- При движении открываются три гекса за границей первого кольца.
+        local q,r=cell.q,cell.r
+        local radius=math.max(math.abs(q),math.abs(r),math.abs(q+r))
+        if mode==2 then
+          -- Первая волна открывает центр, вторая одновременно открывает шесть соседей.
+          visible[cell]=step<48 and (radius==0 or (radius==1 and tick>=8))
+          if visible[cell] then
+            if radius==0 and tick<8 then
+              reveal[cell]=6
+            elseif radius==1 then
+              -- Для каждого соседа читаем маску движения от центра к нему.
+              for index,side in ipairs(directions) do
+                if q==side[1] and r==side[2] then reveal[cell]=6+index;break end
+              end
+            end
+          end
+        else
+          local d=directions[mode-2]
+          local x,y=q-d[1],r-d[2]
+          visible[cell]=radius<=1
+          if radius==2 and step<32 and math.max(math.abs(x),math.abs(y),math.abs(x+y))<=1 then
+            -- Выбираем направление от переднего гекса к каждому новому соседу.
+            visible[cell]=true
+            for index,side in ipairs(directions) do
+              if x==side[1] and y==side[2] then reveal[cell]=6+index;break end
+            end
+          end
+        end
+      end
+    end
     -- Для каждой клетки находим закрытые стороны в порядке E, SE, SW, W, NW, NE.
     for _,cell in ipairs(cells) do
-      if cell.visible then
+      if visible[cell] then
         local sides={}
         for index,d in ipairs(directions) do
           local other=lookup[key(cell.q+d[1],cell.r+d[2])]
-          if not other or not other.visible then sides[#sides+1]=(index-1)*48 end
+          if not other or not visible[other] then sides[#sides+1]=(index-1)*48 end
         end
         -- Без сдвига все гексы показывают выбранную фазу.
-        local phase=(tick+(dlg.data.fogShift and (cell.q+3*cell.r) or 0))%8+1
+        local phase=(idleTick+(dlg.data.fogShift and (cell.q+3*cell.r) or 0))%8+1
         if not images[phase] then images[phase]=Hex.capture(sprite,layer,phase,source) end
         local image=images[phase]
+        -- Сдвиг Idle не меняет выбранную фазу раскрытия.
+        local curtain
+        if reveal[cell] then
+          local bounds=Rectangle(reveal[cell]*48,source.bounds.y,48,42)
+          curtain=Hex.capture(sprite,layer,tick%8+1,{bounds=bounds,rows=revealRows})
+        end
         -- В общей части двух гексов чёрный пиксель любой маски имеет приоритет.
         for y=0,41 do
           local margin=inset[y+1] or inset[43-y] or 0
           for x=margin,47-margin do
-            local covered=false
+            local covered=curtain and app.pixelColor.rgbaA(curtain:getPixel(x,y))>0
             for _,offset in ipairs(sides) do
               if app.pixelColor.rgbaA(image:getPixel(offset+x,y))>0 then covered=true;break end
             end
@@ -1284,28 +1392,72 @@ local function openFog()
     dlg:repaint()
   end
   local syncingFrame=false
+  local lastTime=""
+  -- Считаем оставшееся время по длительностям кадров документа в порядке показа.
+  local function transitionTime(span)
+    local count,position,reverse,title=span,step,false,"Раскрытие"
+    if step>=2*span+16 then
+      count,position,title=8,step-2*span-16,"Пауза"
+    elseif step>=span+16 then
+      position,reverse,title=step-span-16,true,"Закрытие"
+    elseif step>=span then
+      count,position,title=16,step-span,"Idle"
+    end
+    -- Уточняем текущую волну для двухэтапного перехода.
+    if mode==2 and (step<span or reverse) then
+      title=title..(tick<8 and " центра" or " кольца")
+    end
+    local frames=sprite.frames
+    local remaining,total,interval=0,0,0
+    for i=0,count-1 do
+      local index=reverse and count-1-i or i
+      local duration=frames[index%8+1].duration
+      total=total+duration
+      if i>=position then remaining=remaining+duration end
+      if i==position then interval=duration end
+    end
+    return ("%s · осталось %.0f / %.0f мс"):format(title,remaining*1000,total*1000),interval
+  end
   local function refreshFog(advance)
     if app.sprite~=sprite or app.layer~=layer then
       if preview then preview=nil;dlg:repaint() end
       return
     end
-    if advance and dlg.data.fogPlay then tick=(tick+1)%8 end
+    -- После раскрытия проигрываем два цикла Idle, закрываем поле и выдерживаем паузу.
+    local span=mode==2 and 16 or 8
+    if advance and dlg.data.fogPlay then
+      step=(step+1)%(mode==1 and 8 or 2*span+24)
+      if step<span then tick=step
+      elseif step<span+16 then tick=span-1
+      elseif step<2*span+16 then tick=2*span+15-step
+      else tick=0 end
+    end
+    -- В режиме Idle сохраняем прежнюю частоту независимого просмотра.
+    local text,interval="ЛКМ по гексу — открыть или закрыть",0.15
+    if mode~=1 then text,interval=transitionTime(span) end
+    if math.abs(clock.interval-interval)>0.0001 then clock.interval=interval end
+    if lastTime~=text then
+      dlg:modify{id="fogHint",text=text}
+      lastTime=text
+    end
     if not run(redraw,false) then dlg:close();return end
     -- Обновляем ползунок при воспроизведении без повторного вызова перемотки.
-    if dlg.data.fogFrame~=tick+1 then
+    local slider=mode==2 and "fogCenter" or "fogFrame"
+    if dlg.data[slider]~=tick+1 then
       syncingFrame=true
-      dlg:modify{id="fogFrame",value=tick+1}
+      dlg:modify{id=slider,value=tick+1}
       syncingFrame=false
     end
   end
   local function selectFogFrame()
     if syncingFrame or app.sprite~=sprite or app.layer~=layer then return end
     -- Останавливаем просмотр на выбранной фазе тумана.
-    tick=dlg.data.fogFrame-1
+    tick=dlg.data[mode==2 and "fogCenter" or "fogFrame"]-1
+    step=tick
     if dlg.data.fogPlay then dlg:modify{id="fogPlay",selected=false} end
     refreshFog(false)
   end
-  dlg=Dialog{title="FOG · Idle",onclose=function()
+  dlg=Dialog{title="FOG · Просмотр",onclose=function()
     if clock then clock:stop() end
     fogDialog=nil
   end}
@@ -1316,13 +1468,14 @@ local function openFog()
       gc:fillRect(Rectangle(0,0,240,170))
       if preview then gc:drawImage(preview,0,0) end
       gc.color=Color{r=95,g=108,b=125}
-      if not preview then gc:fillText("Выбери исходный слой Idle",8,78);return end
+      if not preview then gc:fillText("Выбери исходный слой FOG",8,78);return end
+      if mode~=1 then return end
       for _,cell in ipairs(cells) do
         if not cell.visible then gc:fillRect(Rectangle(cell.x+23,cell.y+20,2,2)) end
       end
     end,
     onmouseup=function(ev)
-      if ev.button~=MouseButton.LEFT or not preview then return end
+      if mode~=1 or ev.button~=MouseButton.LEFT or not preview then return end
       for _,cell in ipairs(cells) do
         local x,y=ev.x-cell.x,ev.y-cell.y
         local margin=inset[y+1] or inset[43-y] or 0
@@ -1334,17 +1487,38 @@ local function openFog()
       end
     end}
   dlg:newrow()
+  -- Переключение режима не затрагивает активный кадр документа.
+  if #modes>1 then
+    dlg:combobox{id="fogMode",label="Режим",options=modes,option=modes[1],onchange=function()
+      for index,name in ipairs(modes) do
+        if name==dlg.data.fogMode then mode=index;break end
+      end
+      step,tick=0,0
+      -- Показываем обе волны на общей шкале из шестнадцати кадров.
+      syncingFrame=true
+      dlg:modify{id="fogFrame",visible=mode~=2}
+      dlg:modify{id="fogCenter",visible=mode==2}
+      syncingFrame=false
+      refreshFog(false)
+    end}
+    dlg:newrow()
+  end
   dlg:slider{id="fogFrame",label="Кадр",min=1,max=8,value=tick+1,onchange=selectFogFrame}
+  if #modes>1 then
+    dlg:newrow()
+    dlg:slider{id="fogCenter",label="Кадр",min=1,max=16,value=1,visible=false,onchange=selectFogFrame}
+  end
   dlg:newrow()
   dlg:check{id="fogPlay",text="Анимация",selected=false}
   dlg:check{id="fogShift",text="Сдвиг 04",selected=false}
   dlg:button{text="Информация",onclick=function()
     -- Пересчитываем объём по запросу, включая несохранённые правки.
     local ok,report=pcall(fogInfo,sprite,layer,source)
-    app.alert{title="FOG · Расчёт размера",text=ok and report or tostring(report)}
+    if ok then showFogInfo(report)
+    else app.alert{title="FOG · Расчёт размера",text=tostring(report)} end
   end}
   dlg:newrow()
-  dlg:label{text="ЛКМ по гексу — открыть или закрыть"}
+  dlg:label{id="fogHint",text="Раскрытие кольца · осталось 1600 / 1600 мс"}
   clock=Timer{interval=0.15,ontick=function() refreshFog(true) end}
   fogDialog=dlg
   dlg:show{wait=false}
